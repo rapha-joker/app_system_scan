@@ -1,0 +1,506 @@
+import os
+import platform
+import psutil
+import socket
+import subprocess
+import datetime
+import sys
+import time
+import re
+from pathlib import Path
+
+
+def get_documents_path():
+    """Retorna o caminho da pasta Documentos do usuário atual."""
+    if platform.system() == "Windows":
+        return str(Path.home() / "Documents")
+    doc_path = Path.home() / "Documents"
+    return str(doc_path if doc_path.exists() else Path.home())
+
+
+
+def safe_run(command, shell=False):
+    """Executa comandos com retorno seguro."""
+    try:
+        return subprocess.run(command, shell=shell, capture_output=True, text=True, check=False)
+    except Exception:
+        return None
+
+
+
+def get_general_info():
+    """Coleta informações gerais do sistema."""
+    try:
+        user = os.getlogin()
+    except Exception:
+        user = os.environ.get("USERNAME") or os.environ.get("USER") or "Desconhecido"
+
+    hostname = socket.gethostname()
+
+    try:
+        disk = psutil.disk_usage("C:\\" if platform.system() == "Windows" else "/")
+        percent_used = disk.percent
+        total_gb = disk.total / (1024 ** 3)
+    except Exception:
+        percent_used = 0
+        total_gb = 0
+
+    status_disk = "Normal"
+    if percent_used >= 75:
+        status_disk = "Crítico"
+    elif percent_used >= 50:
+        status_disk = "Atenção"
+
+    processor = platform.processor() or platform.machine()
+    ram_total_gb = psutil.virtual_memory().total / (1024 ** 3)
+    status_ram = "Crítico" if ram_total_gb < 16 else "Normal"
+
+    if platform.system() == "Windows":
+        os_info = f"Windows {platform.release()} (Build {platform.version()})"
+    else:
+        os_info = f"{platform.system()} {platform.release()} ({platform.version()})"
+
+    return {
+        "user": user,
+        "hostname": hostname,
+        "disk_total": f"{total_gb:.2f} GB",
+        "disk_used_percent": percent_used,
+        "disk_status": status_disk,
+        "processor": processor,
+        "ram_total": f"{ram_total_gb:.2f} GB",
+        "ram_status": status_ram,
+        "os_info": os_info,
+    }
+
+
+
+def get_temp_files_size_gb():
+    temp_files_gb = "0.00"
+    if platform.system() == "Windows":
+        try:
+            temp_path = os.environ.get("TEMP")
+            if temp_path and os.path.exists(temp_path):
+                total_size = 0
+                for dirpath, _, filenames in os.walk(temp_path):
+                    for filename in filenames:
+                        filepath = os.path.join(dirpath, filename)
+                        try:
+                            total_size += os.path.getsize(filepath)
+                        except Exception:
+                            continue
+                temp_files_gb = f"{total_size / (1024 ** 3):.2f}"
+        except Exception:
+            temp_files_gb = "Erro ao calcular"
+    return temp_files_gb
+
+
+
+def get_latest_bsod_info():
+    """Busca a BSOD mais recente e tenta extrair o código do erro."""
+    result = {
+        "summary": "Nenhuma detectada recentemente",
+        "error_code": "Não identificado",
+        "date": "N/A",
+    }
+
+    if platform.system() != "Windows":
+        return result
+
+    # Busca eventos de bugcheck/erro crítico mais comuns no Windows.
+    ps_script = r"""
+$events = Get-WinEvent -FilterHashtable @{LogName='System'; Id=1001} -MaxEvents 20 -ErrorAction SilentlyContinue |
+    Where-Object { $_.ProviderName -in @('Microsoft-Windows-WER-SystemErrorReporting','BugCheck') }
+
+if (-not $events) {
+    $events = Get-WinEvent -LogName System -MaxEvents 200 -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.LevelDisplayName -eq 'Critical' -or
+            $_.Message -match 'bugcheck' -or
+            $_.Message -match 'tela azul' -or
+            $_.Message -match 'blue screen'
+        } | Select-Object -First 1
+}
+
+if ($events) {
+    $event = $events | Select-Object -First 1
+    $message = $event.Message
+    $code = $null
+
+    if ($message -match '(?i)(bugcheck (was|code is|code:)?\s*[:\-]?\s*)(0x[0-9A-F]+)') {
+        $code = $matches[3]
+    } elseif ($message -match '(?i)(stop code\s*[:\-]?\s*)([A-Z0-9_]+)') {
+        $code = $matches[2]
+    } elseif ($message -match '(?i)(c[oó]digo\s*[:\-]?\s*)(0x[0-9A-F]+|[A-Z0-9_]+)') {
+        $code = $matches[2]
+    }
+
+    [PSCustomObject]@{
+        TimeCreated = $event.TimeCreated.ToString('yyyy-MM-dd HH:mm:ss')
+        Id = $event.Id
+        Provider = $event.ProviderName
+        ErrorCode = if ($code) { $code } else { '' }
+        Message = $message
+    } | ConvertTo-Json -Compress -Depth 4
+}
+"""
+    res = safe_run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script])
+    if not res or not res.stdout.strip():
+        return result
+
+    raw = res.stdout.strip()
+    # Tenta fazer parse simples sem depender de json module extra aqui.
+    # Como o script pode conter quebras/escapes, usamos regex robusta.
+    date_match = re.search(r'"TimeCreated"\s*:\s*"([^"]+)"', raw)
+    code_match = re.search(r'"ErrorCode"\s*:\s*"([^"]*)"', raw)
+    msg_match = re.search(r'"Message"\s*:\s*"((?:\\.|[^"])*)"', raw)
+
+    event_date = date_match.group(1) if date_match else "N/A"
+    error_code = code_match.group(1).strip() if code_match else ""
+    message = msg_match.group(1) if msg_match else ""
+    message = message.encode("utf-8").decode("unicode_escape", errors="ignore") if message else ""
+
+    if message:
+        result["summary"] = f"Possível BSOD detectada em {event_date}"
+        result["date"] = event_date
+        result["error_code"] = error_code if error_code else "Não identificado"
+    return result
+
+
+
+def get_windows_updates_info():
+    updates_pending = "Verificação manual necessária"
+    if platform.system() == "Windows":
+        cmd = r"(New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search('IsInstalled=0').Updates.Count"
+        res = safe_run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd])
+        if res and res.stdout.strip().isdigit():
+            updates_pending = f"{res.stdout.strip()} atualizações pendentes"
+    return updates_pending
+
+
+
+def get_top_processes():
+    """Retorna top 5 processos por memória e CPU em percentuais alinhados ao Gerenciador de Tarefas."""
+    proc_objects = []
+    logical_cpus = max(psutil.cpu_count(logical=True) or 1, 1)
+
+    # Inicializa medição de CPU por processo.
+    for proc in psutil.process_iter(["pid", "name", "memory_percent"]):
+        try:
+            proc.cpu_percent(interval=None)
+            proc_objects.append(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+
+    time.sleep(1.2)
+
+    processes = []
+    for proc in proc_objects:
+        try:
+            info = proc.as_dict(attrs=["pid", "name", "memory_percent"])
+            raw_cpu_percent = float(proc.cpu_percent(interval=None) or 0)
+            taskmgr_cpu_percent = raw_cpu_percent / logical_cpus
+
+            info["name"] = info.get("name") or f"PID {info.get('pid')}"
+            info["memory_percent"] = float(info.get("memory_percent") or 0)
+            info["cpu_percent"] = round(min(max(taskmgr_cpu_percent, 0.0), 100.0), 2)
+            processes.append(info)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, ValueError):
+            continue
+
+    top_mem = sorted(processes, key=lambda x: x.get("memory_percent", 0), reverse=True)[:5]
+    top_cpu = sorted(processes, key=lambda x: x.get("cpu_percent", 0), reverse=True)[:5]
+    return top_mem, top_cpu
+
+
+
+def get_performance_info():
+    """Coleta informações de performance (Temp, BSOD, Updates, Consumo Médio, Top 5)."""
+    temp_files_gb = get_temp_files_size_gb()
+    bsod_info = get_latest_bsod_info()
+    updates_pending = get_windows_updates_info()
+
+    cpu_usage = psutil.cpu_percent(interval=1)
+    ram_usage_percent = psutil.virtual_memory().percent
+
+    status_perf = "Normal"
+    if cpu_usage > 80 or ram_usage_percent > 80:
+        status_perf = "Crítico"
+    elif cpu_usage >= 60 or ram_usage_percent >= 60:
+        status_perf = "Atenção"
+
+    top_mem, top_cpu = get_top_processes()
+
+    return {
+        "temp_files_gb": temp_files_gb,
+        "bsod": bsod_info["summary"],
+        "bsod_error_code": bsod_info["error_code"],
+        "bsod_date": bsod_info["date"],
+        "updates": updates_pending,
+        "cpu_usage": cpu_usage,
+        "ram_usage_percent": ram_usage_percent,
+        "perf_status": status_perf,
+        "top_mem": top_mem,
+        "top_cpu": top_cpu,
+    }
+
+
+
+def get_installed_software_versions():
+    """Retorna softwares instalados no Windows via registro com nome e versão."""
+    software_map = {}
+    if platform.system() != "Windows":
+        return software_map
+
+    ps_script = r"""
+$paths = @(
+    'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*',
+    'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+
+Get-ItemProperty $paths -ErrorAction SilentlyContinue |
+    Where-Object { $_.DisplayName } |
+    Select-Object DisplayName, DisplayVersion |
+    ConvertTo-Json -Compress -Depth 3
+"""
+    res = safe_run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script])
+    if not res or not res.stdout.strip():
+        return software_map
+
+    text = res.stdout.strip()
+    # Parse leve sem depender de estrutura exata.
+    matches = re.findall(r'"DisplayName"\s*:\s*"((?:\\.|[^"])*)"\s*,\s*"DisplayVersion"\s*:\s*("((?:\\.|[^"])*)"|null)', text)
+    for match in matches:
+        display_name = match[0].encode("utf-8").decode("unicode_escape", errors="ignore")
+        display_version = match[2].encode("utf-8").decode("unicode_escape", errors="ignore") if match[2] else ""
+        software_map[display_name.lower()] = {
+            "name": display_name,
+            "version": display_version.strip() or "Versão não identificada",
+        }
+    return software_map
+
+
+
+def get_security_info():
+    """Verifica a presença de softwares de segurança e versão quando disponível."""
+    softwares = {
+        "Trend Micro Apex One Security Agent": "Não encontrado",
+        "GlobalProtect": "Não encontrado",
+        "Cisco Secure Client - Umbrella": "Não encontrado",
+    }
+
+    installed = get_installed_software_versions()
+    search_terms = {
+        "Trend Micro Apex One Security Agent": [
+            "trend micro apex one security agent",
+            "apex one security agent",
+            "trend micro apex one",
+        ],
+        "GlobalProtect": ["globalprotect"],
+        "Cisco Secure Client - Umbrella": [
+            "cisco secure client - umbrella",
+            "cisco secure client",
+            "umbrella",
+        ],
+    }
+
+    for software_name, terms in search_terms.items():
+        found = None
+        for installed_name, info in installed.items():
+            if any(term in installed_name for term in terms):
+                found = info
+                break
+        if found:
+            if software_name == "Trend Micro Apex One Security Agent":
+                softwares[software_name] = f"Instalado - versão {found['version']}"
+            else:
+                softwares[software_name] = f"Instalado - versão {found['version']}"
+
+    return softwares
+
+
+
+def get_report_directory(hostname, now=None):
+    """Cria a estrutura Documentos/hostname/YYYY-MM-DD."""
+    now = now or datetime.datetime.now()
+    base_dir = Path(get_documents_path()) / hostname / now.strftime("%Y-%m-%d")
+    base_dir.mkdir(parents=True, exist_ok=True)
+    return base_dir
+
+
+
+def get_report_filepaths(hostname, now=None):
+    """Retorna caminhos do relatório HTML e do battery report sem sobrescrever arquivos."""
+    now = now or datetime.datetime.now()
+    report_dir = get_report_directory(hostname, now)
+    timestamp = now.strftime("%Y-%m-%d_%H-%M-%S")
+    report_path = report_dir / f"{timestamp}_relatorio_sistema.html"
+    battery_path = report_dir / f"{timestamp}_battery_report.html"
+    return report_path, battery_path
+
+
+
+def get_battery_info(battery_report_path):
+    """Gera relatório de bateria no Windows na mesma pasta do relatório principal."""
+    status = "Não disponível"
+    if platform.system() == "Windows":
+        try:
+            subprocess.run(
+                ["powercfg", "/batteryreport", "/output", str(battery_report_path)],
+                check=True,
+                capture_output=True,
+            )
+            status = f"Relatório gerado em {battery_report_path}"
+        except Exception:
+            status = "Erro ao gerar relatório de bateria"
+    return {"status": status, "path": str(battery_report_path)}
+
+
+
+def generate_html(data):
+    """Gera o relatório HTML final com layout profissional."""
+
+    def format_list(procs, key):
+        if not procs:
+            return "<li>Nenhum processo identificado.</li>"
+        return "".join(
+            [f"<li>{p.get('name', 'Desconhecido')} (PID {p.get('pid', '-')}) : {p.get(key, 0):.2f}%</li>" for p in procs]
+        )
+
+    html = f"""
+    <!DOCTYPE html>
+    <html lang="pt-BR">
+    <head>
+        <meta charset="UTF-8">
+        <style>
+            body {{ font-family: 'Segoe UI', sans-serif; background: #f0f2f5; color: #333; margin: 0; padding: 20px; }}
+            .card {{ background: white; border-radius: 10px; padding: 20px; margin-bottom: 20px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }}
+            h1 {{ color: #004a99; text-align: center; }}
+            h2 {{ color: #007bff; border-bottom: 2px solid #007bff; padding-bottom: 5px; }}
+            table {{ width: 100%; border-collapse: collapse; }}
+            th, td {{ text-align: left; padding: 12px; border-bottom: 1px solid #eee; vertical-align: top; }}
+            .status-crítico, .status-critico {{ color: #d9534f; font-weight: bold; }}
+            .status-atenção, .status-atencao {{ color: #f0ad4e; font-weight: bold; }}
+            .status-normal {{ color: #5cb85c; font-weight: bold; }}
+            ul {{ list-style: none; padding: 0; }}
+            li {{ background: #f8f9fa; margin: 5px 0; padding: 8px; border-left: 4px solid #007bff; border-radius: 4px; }}
+        </style>
+    </head>
+    <body>
+        <h1>Relatório de Saúde do Sistema</h1>
+        <p style="text-align:center">Gerado em: {datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')}</p>
+
+        <div class="card">
+            <h2>Aba Geral</h2>
+            <table>
+                <tr><td>Usuário</td><td>{data['general']['user']}</td></tr>
+                <tr><td>Hostname</td><td>{data['general']['hostname']}</td></tr>
+                <tr><td>Armazenamento</td><td>{data['general']['disk_total']} ({data['general']['disk_used_percent']}%) - <span class="status-{data['general']['disk_status'].lower()}">{data['general']['disk_status']}</span></td></tr>
+                <tr><td>Processador</td><td>{data['general']['processor']}</td></tr>
+                <tr><td>RAM</td><td>{data['general']['ram_total']} - <span class="status-{data['general']['ram_status'].lower()}">{data['general']['ram_status']}</span></td></tr>
+                <tr><td>Sistema</td><td>{data['general']['os_info']}</td></tr>
+            </table>
+        </div>
+
+        <div class="card">
+            <h2>Aba Performance</h2>
+            <table>
+                <tr><td>Arquivos Temporários</td><td>{data['perf']['temp_files_gb']} GB</td></tr>
+                <tr><td>BSOD</td><td>{data['perf']['bsod']}</td></tr>
+                <tr><td>Código do erro BSOD</td><td>{data['perf']['bsod_error_code']}</td></tr>
+                <tr><td>Data do evento BSOD</td><td>{data['perf']['bsod_date']}</td></tr>
+                <tr><td>Windows Update</td><td>{data['perf']['updates']}</td></tr>
+                <tr><td>Uso CPU</td><td>{data['perf']['cpu_usage']}%</td></tr>
+                <tr><td>Uso RAM</td><td>{data['perf']['ram_usage_percent']}%</td></tr>
+                <tr><td>Status Geral</td><td><span class="status-{data['perf']['perf_status'].lower()}">{data['perf']['perf_status']}</span></td></tr>
+            </table>
+
+            <h3>Top 5 Memória (maiores percentuais)</h3><ul>{format_list(data['perf']['top_mem'], 'memory_percent')}</ul>
+            <h3>Top 5 CPU (maiores percentuais)</h3><ul>{format_list(data['perf']['top_cpu'], 'cpu_percent')}</ul>
+        </div>
+
+        <div class="card">
+            <h2>Aba Segurança</h2>
+            <table>
+                {"".join([f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in data['security'].items()])}
+            </table>
+        </div>
+
+        <div class="card">
+            <h2>Aba Bateria</h2>
+            <p>{data['battery']['status']}</p>
+        </div>
+    </body>
+    </html>
+    """
+    return html
+
+
+
+def setup_scheduler():
+    """Cria/atualiza a tarefa 'system_scan' para rodar a cada 30 minutos, das 09:00 às 17:00."""
+    if platform.system() != "Windows":
+        return
+
+    task_name = "system_scan"
+    script_path = os.path.abspath(sys.argv[0])
+
+    pythonw_path = Path(sys.executable)
+    if pythonw_path.name.lower() == "python.exe":
+        candidate = pythonw_path.with_name("pythonw.exe")
+        python_exec = str(candidate if candidate.exists() else pythonw_path)
+    else:
+        python_exec = str(pythonw_path)
+
+    task_command = f'\"{python_exec}\" \"{script_path}\"'
+
+    cmd = [
+        "schtasks",
+        "/create",
+        "/tn", task_name,
+        "/tr", task_command,
+        "/sc", "daily",
+        "/st", "09:00",
+        "/ri", "30",
+        "/du", "08:00",
+        "/f",
+    ]
+
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        print("Tarefa 'system_scan' agendada/atualizada com sucesso no Windows.")
+    except subprocess.CalledProcessError as exc:
+        err = (exc.stderr or exc.stdout or "").strip()
+        print(f"Erro ao agendar a tarefa 'system_scan'. Execute como Administrador, se necessário. Detalhe: {err}")
+    except Exception as exc:
+        print(f"Erro ao agendar a tarefa 'system_scan': {exc}")
+
+
+
+def main():
+    general = get_general_info()
+    now = datetime.datetime.now()
+    report_path, battery_report_path = get_report_filepaths(general["hostname"], now)
+
+    data = {
+        "general": general,
+        "perf": get_performance_info(),
+        "security": get_security_info(),
+        "battery": get_battery_info(battery_report_path),
+    }
+
+    report_html = generate_html(data)
+
+    try:
+        with open(report_path, "w", encoding="utf-8") as f:
+            f.write(report_html)
+        print(f"Relatório gerado e salvo em: {report_path}")
+    except Exception as exc:
+        print(f"Erro ao salvar relatório: {exc}")
+
+    setup_scheduler()
+    print("Processo concluído com sucesso.")
+
+
+if __name__ == "__main__":
+    main()
